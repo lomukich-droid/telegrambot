@@ -1,0 +1,537 @@
+import asyncio
+import json
+import os
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ConversationHandler, ContextTypes
+import logging
+
+# Включаем логирование
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+
+# Этапы разговора
+LANG_SELECT, REG_NAME, REG_EMAIL, CHOOSING = range(4)
+CRYPTO_CURR, CRYPTO_AMOUNT = range(4, 6)
+BANK_CURR, BANK_AMOUNT = range(6, 8)
+CASH_CURR, CASH_AMOUNT = range(8, 10)
+CASH_OTHER_CITY, CASH_OTHER_CURR, CASH_OTHER_AMOUNT = range(10, 13)
+
+# Твой токен
+TOKEN = "8531792590:AAElUzJLHar8Nm8hOpZ5f9qKHvFexLjwW5s"
+
+# ----- Адреса криптокошельков -----
+CRYPTO_ADDRESSES = {
+    'BTC': 'bc1qkkfghwxfrfcz6msgfknz74udrfc508yt3xu3hw',
+    'ETH': '0x6aF72f47a96049A2ed883B120566Bba11e36f3B3',
+    'USDT': 'TWFsD52sNvYhetYjndeWzuEej9JbMqg9Fm'
+}
+
+# Доступные валюты
+FIAT_CURRENCIES = ['RUB', 'BYN', 'KZT', 'USD']
+
+# ID администратора
+ADMIN_ID = 8447986508
+
+# ----- Словарь для хранения связи сообщение админа -> пользователь -----
+admin_reply_mapping = {}
+
+# ----- Переводы -----
+LANG = {
+    'ru': {
+        'select_language': "Пожалуйста, выберите язык:",
+        'welcome': "Добро пожаловать! Давай зарегистрируемся.\nОтправь свой @username (можно просто имя, без @):",
+        'ask_email': "Теперь отправь свою электронную почту:",
+        'reg_complete': "Регистрация завершена, {username}!",
+        'main_menu': "Выбери раздел:",
+        'crypto': "💰 Криптовалюта",
+        'bank': "💳 Банковский перевод",
+        'cash': "💶 Наличные",
+        'cash_other': "🏙 Наличные в другом городе",
+        'cancel': "❌ Отмена",
+        'choose_crypto': "Выбери криптовалюту:",
+        'crypto_available': "Доступные валюты: BTC, ETH, USDT. Выбери из списка:",
+        'enter_amount': "Укажи сумму:",
+        'preparing_address': "Принято: {amount} {currency}. Готовим адрес...",
+        'address_message': "Адрес кошелька ({network}):\n`{address}`\n\nПосле оплаты пришлите скриншот сюда.",
+        'choose_bank_currency': "Выбери валюту для банковского перевода:",
+        'bank_available': "Доступные валюты: {currencies}. Выбери из списка:",
+        'preparing_bank': "Принято: {amount} {currency}. Запрашиваю реквизиты...",
+        'bank_reply': "Номера карт выдаёт [администратору](tg://user?id={admin_id}). Напишите ему для получения реквизитов.",
+        'choose_cash_currency': "Выбери валюту для наличных:",
+        'cash_sent': "Запрос отправлен администратору. Ожидайте ответа.",
+        'cash_other_city': "В каком городе вы хотите получить наличные?",
+        'cash_other_currency': "Выберите валюту:",
+        'cash_other_amount': "Укажите сумму:",
+        'cash_other_sent': "Запрос на получение в другом городе отправлен администратору. Ожидайте ответа.",
+        'action_cancelled': "Действие отменено. Выбери раздел:",
+        'not_registered': "Сначала нужно зарегистрироваться. Напиши /start",
+        'use_buttons': "Пожалуйста, используй кнопки меню.",
+        'help_text': "Этот бот помогает получить реквизиты для оплаты.\nКоманды:\n/start – начало работы\nПосле регистрации используй кнопки меню.",
+        'admin_notification': "🔔 Запрос наличных от пользователя @{username}\nEmail: {email}\nВалюта: {currency}\nСумма: {amount}\n\n📝 Ответьте на это сообщение, чтобы отправить ответ пользователю.",
+        'admin_notification_city': "🔔 Запрос наличных в другом городе от @{username}\nEmail: {email}\nГород: {city}\nВалюта: {currency}\nСумма: {amount}\n\n📝 Ответьте на это сообщение, чтобы отправить ответ пользователю.",
+        'admin_response': "✉️ Ответ администратора:\n\n{text}"
+    },
+    'uk': {
+        'select_language': "Будь ласка, оберіть мову:",
+        'welcome': "Ласкаво просимо! Давайте зареєструємося.\nНадішліть свій @username (можна просто ім'я, без @):",
+        'ask_email': "Тепер надішліть свою електронну пошту:",
+        'reg_complete': "Реєстрація завершена, {username}!",
+        'main_menu': "Оберіть розділ:",
+        'crypto': "💰 Криптовалюта",
+        'bank': "💳 Банківський переказ",
+        'cash': "💶 Готівка",
+        'cash_other': "🏙 Готівка в іншому місті",
+        'cancel': "❌ Скасувати",
+        'choose_crypto': "Оберіть криптовалюту:",
+        'crypto_available': "Доступні валюти: BTC, ETH, USDT. Оберіть зі списку:",
+        'enter_amount': "Вкажіть суму:",
+        'preparing_address': "Прийнято: {amount} {currency}. Готуємо адресу...",
+        'address_message': "Адреса гаманця ({network}):\n`{address}`\n\nПісля оплати надішліть скріншот сюди.",
+        'choose_bank_currency': "Оберіть валюту для банківського переказу:",
+        'bank_available': "Доступні валюти: {currencies}. Оберіть зі списку:",
+        'preparing_bank': "Прийнято: {amount} {currency}. Запитую реквізити...",
+        'bank_reply': "Номери карток видає [адміністратор](tg://user?id={admin_id}). Напишіть йому для отримання реквізитів.",
+        'choose_cash_currency': "Оберіть валюту для готівки:",
+        'cash_sent': "Запит надіслано адміністратору. Очікуйте відповіді.",
+        'cash_other_city': "У якому місті ви хочете отримати готівку?",
+        'cash_other_currency': "Оберіть валюту:",
+        'cash_other_amount': "Вкажіть суму:",
+        'cash_other_sent': "Запит на отримання в іншому місті надіслано адміністратору. Очікуйте відповіді.",
+        'action_cancelled': "Дію скасовано. Оберіть розділ:",
+        'not_registered': "Спочатку потрібно зареєструватися. Напишіть /start",
+        'use_buttons': "Будь ласка, використовуйте кнопки меню.",
+        'help_text': "Цей бот допомагає отримати реквізити для оплати.\nКоманди:\n/start – початок роботи\nПісля реєстрації використовуйте кнопки меню.",
+        'admin_notification': "🔔 Запит готівки від користувача @{username}\nEmail: {email}\nВалюта: {currency}\nСума: {amount}\n\n📝 Дайте відповідь на це повідомлення, щоб надіслати відповідь користувачу.",
+        'admin_notification_city': "🔔 Запит готівки в іншому місті від @{username}\nEmail: {email}\nМісто: {city}\nВалюта: {currency}\nСума: {amount}\n\n📝 Дайте відповідь на це повідомлення, щоб надіслати відповідь користувачу.",
+        'admin_response': "✉️ Відповідь адміністратора:\n\n{text}"
+    },
+    'en': {
+        'select_language': "Please select a language:",
+        'welcome': "Welcome! Let's register.\nSend your @username (just name, without @):",
+        'ask_email': "Now send your email:",
+        'reg_complete': "Registration complete, {username}!",
+        'main_menu': "Choose a section:",
+        'crypto': "💰 Crypto",
+        'bank': "💳 Bank transfer",
+        'cash': "💶 Cash",
+        'cash_other': "🏙 Cash in another city",
+        'cancel': "❌ Cancel",
+        'choose_crypto': "Choose cryptocurrency:",
+        'crypto_available': "Available currencies: BTC, ETH, USDT. Choose from the list:",
+        'enter_amount': "Enter the amount:",
+        'preparing_address': "Accepted: {amount} {currency}. Preparing address...",
+        'address_message': "Wallet address ({network}):\n`{address}`\n\nAfter payment, send a screenshot here.",
+        'choose_bank_currency': "Choose currency for bank transfer:",
+        'bank_available': "Available currencies: {currencies}. Choose from the list:",
+        'preparing_bank': "Accepted: {amount} {currency}. Requesting details...",
+        'bank_reply': "Card numbers are issued by [administrator](tg://user?id={admin_id}). Write to him to get the details.",
+        'choose_cash_currency': "Choose currency for cash:",
+        'cash_sent': "Request sent to administrator. Wait for a reply.",
+        'cash_other_city': "In which city do you want to receive cash?",
+        'cash_other_currency': "Choose currency:",
+        'cash_other_amount': "Enter the amount:",
+        'cash_other_sent': "Request for cash in another city sent to administrator. Wait for a reply.",
+        'action_cancelled': "Action cancelled. Choose a section:",
+        'not_registered': "You need to register first. Type /start",
+        'use_buttons': "Please use the menu buttons.",
+        'help_text': "This bot helps you get payment details.\nCommands:\n/start – start\nAfter registration use the menu buttons.",
+        'admin_notification': "🔔 Cash request from @{username}\nEmail: {email}\nCurrency: {currency}\nAmount: {amount}\n\n📝 Reply to this message to send a response to the user.",
+        'admin_notification_city': "🔔 Cash in another city request from @{username}\nEmail: {email}\nCity: {city}\nCurrency: {currency}\nAmount: {amount}\n\n📝 Reply to this message to send a response to the user.",
+        'admin_response': "✉️ Administrator's reply:\n\n{text}"
+    }
+}
+
+# ----- Функция получения перевода -----
+def get_text(user_id: str, key: str, **kwargs) -> str:
+    lang = user_data.get(user_id, {}).get('language', 'ru')
+    template = LANG.get(lang, LANG['ru']).get(key, key)
+    return template.format(**kwargs)
+
+# ----- Работа с файлом пользователей -----
+USER_DATA_FILE = 'users.json'
+
+def load_users():
+    if os.path.exists(USER_DATA_FILE):
+        with open(USER_DATA_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {}
+
+def save_users(users):
+    with open(USER_DATA_FILE, 'w', encoding='utf-8') as f:
+        json.dump(users, f, ensure_ascii=False, indent=2)
+
+# Глобальный словарь с пользователями
+user_data = load_users()
+
+# ----- Клавиатуры -----
+def get_main_keyboard(user_id: str):
+    keyboard = [
+        [KeyboardButton(get_text(user_id, 'crypto'))],
+        [KeyboardButton(get_text(user_id, 'bank'))],
+        [KeyboardButton(get_text(user_id, 'cash'))],
+        [KeyboardButton(get_text(user_id, 'cash_other'))],
+        [KeyboardButton(get_text(user_id, 'cancel'))]
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+def get_language_keyboard():
+    keyboard = [
+        [KeyboardButton("🇷🇺 Русский")],
+        [KeyboardButton("🇺🇦 Українська")],
+        [KeyboardButton("🇬🇧 English")]
+    ]
+    return ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
+
+def get_crypto_keyboard(user_id: str):
+    keyboard = [['BTC', 'ETH', 'USDT']]
+    return ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
+
+def get_fiat_keyboard(user_id: str):
+    keyboard = [[curr] for curr in FIAT_CURRENCIES]
+    return ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
+
+# ----- Обработчики -----
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    if user_id in user_data and 'username' in user_data[user_id] and 'email' in user_data[user_id]:
+        await update.message.reply_text(
+            get_text(user_id, 'main_menu'),
+            reply_markup=get_main_keyboard(user_id)
+        )
+        return CHOOSING
+    else:
+        await update.message.reply_text(
+            "Пожалуйста, выберите язык: / Please select a language: / Будь ласка, оберіть мову:",
+            reply_markup=get_language_keyboard()
+        )
+        return LANG_SELECT
+
+async def select_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    text = update.message.text
+    if "Русский" in text:
+        lang = 'ru'
+    elif "Українська" in text:
+        lang = 'uk'
+    elif "English" in text:
+        lang = 'en'
+    else:
+        await update.message.reply_text(
+            "Пожалуйста, выберите язык кнопками ниже.",
+            reply_markup=get_language_keyboard()
+        )
+        return LANG_SELECT
+
+    if user_id not in user_data:
+        user_data[user_id] = {}
+    user_data[user_id]['language'] = lang
+    save_users(user_data)
+
+    await update.message.reply_text(get_text(user_id, 'welcome'))
+    return REG_NAME
+
+async def get_username(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    username = update.message.text.strip()
+    user_data[user_id]['username'] = username
+    await update.message.reply_text(get_text(user_id, 'ask_email'))
+    return REG_EMAIL
+
+async def get_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    email = update.message.text.strip()
+    user_data[user_id]['email'] = email
+    save_users(user_data)
+    await update.message.reply_text(
+        get_text(user_id, 'reg_complete', username=user_data[user_id]['username']),
+        reply_markup=get_main_keyboard(user_id)
+    )
+    return CHOOSING
+
+async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text
+    user_id = str(update.effective_user.id)
+
+    if user_id not in user_data:
+        await update.message.reply_text(get_text(user_id, 'not_registered'))
+        return ConversationHandler.END
+
+    if text == get_text(user_id, 'crypto'):
+        await update.message.reply_text(
+            get_text(user_id, 'choose_crypto'),
+            reply_markup=get_crypto_keyboard(user_id)
+        )
+        return CRYPTO_CURR
+    elif text == get_text(user_id, 'bank'):
+        await update.message.reply_text(
+            get_text(user_id, 'choose_bank_currency'),
+            reply_markup=get_fiat_keyboard(user_id)
+        )
+        return BANK_CURR
+    elif text == get_text(user_id, 'cash'):
+        await update.message.reply_text(
+            get_text(user_id, 'choose_cash_currency'),
+            reply_markup=get_fiat_keyboard(user_id)
+        )
+        return CASH_CURR
+    elif text == get_text(user_id, 'cash_other'):
+        await update.message.reply_text(get_text(user_id, 'cash_other_city'))
+        return CASH_OTHER_CITY
+    elif text == get_text(user_id, 'cancel'):
+        await update.message.reply_text(
+            get_text(user_id, 'action_cancelled'),
+            reply_markup=get_main_keyboard(user_id)
+        )
+        return CHOOSING
+    else:
+        await update.message.reply_text(
+            get_text(user_id, 'use_buttons'),
+            reply_markup=get_main_keyboard(user_id)
+        )
+        return CHOOSING
+
+# ----- Криптовалюта -----
+async def crypto_get_currency(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    currency = update.message.text.upper()
+    if currency not in CRYPTO_ADDRESSES:
+        await update.message.reply_text(
+            get_text(user_id, 'crypto_available'),
+            reply_markup=get_crypto_keyboard(user_id)
+        )
+        return CRYPTO_CURR
+    context.user_data['crypto_currency'] = currency
+    await update.message.reply_text(get_text(user_id, 'enter_amount'))
+    return CRYPTO_AMOUNT
+
+async def crypto_get_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    amount = update.message.text
+    currency = context.user_data.get('crypto_currency', '???')
+    address = CRYPTO_ADDRESSES.get(currency, 'адрес не найден')
+    network = {
+        'BTC': 'Bitcoin',
+        'ETH': 'Ethereum (ERC20)',
+        'USDT': 'TRC20'
+    }.get(currency, '')
+    await update.message.reply_text(
+        get_text(user_id, 'preparing_address', amount=amount, currency=currency)
+    )
+    await asyncio.sleep(3)
+    await update.message.reply_text(
+        get_text(user_id, 'address_message', network=network, address=address),
+        parse_mode='Markdown',
+        reply_markup=get_main_keyboard(user_id)
+    )
+    context.user_data.clear()
+    return CHOOSING
+
+# ----- Банковский перевод -----
+async def bank_get_currency(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    currency = update.message.text.upper()
+    if currency not in FIAT_CURRENCIES:
+        await update.message.reply_text(
+            get_text(user_id, 'bank_available', currencies=', '.join(FIAT_CURRENCIES)),
+            reply_markup=get_fiat_keyboard(user_id)
+        )
+        return BANK_CURR
+    context.user_data['bank_currency'] = currency
+    await update.message.reply_text(get_text(user_id, 'enter_amount'))
+    return BANK_AMOUNT
+
+async def bank_get_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    amount = update.message.text
+    currency = context.user_data.get('bank_currency', '???')
+    await update.message.reply_text(
+        get_text(user_id, 'preparing_bank', amount=amount, currency=currency)
+    )
+    await asyncio.sleep(3)
+    await update.message.reply_text(
+        get_text(user_id, 'bank_reply', admin_id=ADMIN_ID),
+        parse_mode='Markdown',
+        reply_markup=get_main_keyboard(user_id)
+    )
+    context.user_data.clear()
+    return CHOOSING
+
+# ----- Наличные (обычные) -----
+async def cash_get_currency(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    currency = update.message.text.upper()
+    if currency not in FIAT_CURRENCIES:
+        await update.message.reply_text(
+            get_text(user_id, 'bank_available', currencies=', '.join(FIAT_CURRENCIES)),
+            reply_markup=get_fiat_keyboard(user_id)
+        )
+        return CASH_CURR
+    context.user_data['cash_currency'] = currency
+    await update.message.reply_text(get_text(user_id, 'enter_amount'))
+    return CASH_AMOUNT
+
+async def cash_get_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    amount = update.message.text
+    currency = context.user_data.get('cash_currency', '???')
+    username = user_data.get(user_id, {}).get('username', 'Неизвестно')
+    email = user_data.get(user_id, {}).get('email', 'Не указан')
+
+    admin_msg = await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=(
+            f"🔔 Запрос наличных от пользователя @{username}\n"
+            f"Email: {email}\n"
+            f"Валюта: {currency}\n"
+            f"Сумма: {amount}\n\n"
+            "📝 Ответьте на это сообщение, чтобы отправить ответ пользователю."
+        )
+    )
+
+    admin_reply_mapping[admin_msg.message_id] = user_id
+
+    await update.message.reply_text(
+        get_text(user_id, 'cash_sent'),
+        reply_markup=get_main_keyboard(user_id)
+    )
+    context.user_data.clear()
+    return CHOOSING
+
+# ----- Наличные в другом городе -----
+async def cash_other_city(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    city = update.message.text.strip()
+    context.user_data['cash_city'] = city
+    await update.message.reply_text(
+        get_text(user_id, 'cash_other_currency'),
+        reply_markup=get_fiat_keyboard(user_id)
+    )
+    return CASH_OTHER_CURR
+
+async def cash_other_currency(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    currency = update.message.text.upper()
+    if currency not in FIAT_CURRENCIES:
+        await update.message.reply_text(
+            get_text(user_id, 'bank_available', currencies=', '.join(FIAT_CURRENCIES)),
+            reply_markup=get_fiat_keyboard(user_id)
+        )
+        return CASH_OTHER_CURR
+    context.user_data['cash_other_currency'] = currency
+    await update.message.reply_text(get_text(user_id, 'cash_other_amount'))
+    return CASH_OTHER_AMOUNT
+
+async def cash_other_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    amount = update.message.text
+    city = context.user_data.get('cash_city', 'не указан')
+    currency = context.user_data.get('cash_other_currency', '???')
+    username = user_data.get(user_id, {}).get('username', 'Неизвестно')
+    email = user_data.get(user_id, {}).get('email', 'Не указан')
+
+    admin_msg = await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=(
+            f"🔔 Запрос наличных в другом городе от @{username}\n"
+            f"Email: {email}\n"
+            f"Город: {city}\n"
+            f"Валюта: {currency}\n"
+            f"Сумма: {amount}\n\n"
+            "📝 Ответьте на это сообщение, чтобы отправить ответ пользователю."
+        )
+    )
+
+    admin_reply_mapping[admin_msg.message_id] = user_id
+
+    await update.message.reply_text(
+        get_text(user_id, 'cash_other_sent'),
+        reply_markup=get_main_keyboard(user_id)
+    )
+    context.user_data.clear()
+    return CHOOSING
+
+# ----- Обработка ответов администратора -----
+async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not update.message.reply_to_message:
+        return
+    replied_msg_id = update.message.reply_to_message.message_id
+    if replied_msg_id in admin_reply_mapping:
+        user_id = int(admin_reply_mapping[replied_msg_id])
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=get_text(str(user_id), 'admin_response', text=update.message.text)
+            )
+            del admin_reply_mapping[replied_msg_id]
+        except Exception as e:
+            logging.error(f"Не удалось отправить ответ пользователю {user_id}: {e}")
+            await update.message.reply_text("Не удалось доставить ответ пользователю.")
+    else:
+        await update.message.reply_text("Это сообщение не связано с активным запросом.")
+
+# ----- Отмена (обработчик для кнопки Отмена в любом состоянии) -----
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    await update.message.reply_text(
+        get_text(user_id, 'action_cancelled'),
+        reply_markup=get_main_keyboard(user_id)
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = str(update.effective_user.id)
+    await update.message.reply_text(get_text(user_id, 'help_text'))
+
+async def fallback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = str(update.effective_user.id)
+    await update.message.reply_text(
+        get_text(user_id, 'use_buttons'),
+        reply_markup=get_main_keyboard(user_id) if user_id in user_data else None
+    )
+
+def main():
+    app = Application.builder().token(TOKEN).build()
+
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler('start', start)],
+        states={
+            LANG_SELECT: [MessageHandler(filters.TEXT & ~filters.COMMAND, select_language)],
+            REG_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_username)],
+            REG_EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_email)],
+            CHOOSING: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_choice)],
+            CRYPTO_CURR: [MessageHandler(filters.TEXT & ~filters.COMMAND, crypto_get_currency)],
+            CRYPTO_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, crypto_get_amount)],
+            BANK_CURR: [MessageHandler(filters.TEXT & ~filters.COMMAND, bank_get_currency)],
+            BANK_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, bank_get_amount)],
+            CASH_CURR: [MessageHandler(filters.TEXT & ~filters.COMMAND, cash_get_currency)],
+            CASH_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, cash_get_amount)],
+            CASH_OTHER_CITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, cash_other_city)],
+            CASH_OTHER_CURR: [MessageHandler(filters.TEXT & ~filters.COMMAND, cash_other_currency)],
+            CASH_OTHER_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, cash_other_amount)],
+        },
+        fallbacks=[
+            CommandHandler('cancel', cancel),
+            MessageHandler(filters.Regex('^❌ Отмена$'), cancel),
+            MessageHandler(filters.Regex('^❌ Cancel$'), cancel),
+            MessageHandler(filters.Regex('^❌ Скасувати$'), cancel),
+        ],
+    )
+
+    app.add_handler(conv_handler)
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback))
+
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.REPLY & filters.User(user_id=ADMIN_ID),
+        handle_admin_reply
+    ))
+
+    print("✅ Мультиязычный бот с новыми разделами запущен!")
+    print(f"📁 Данные пользователей сохраняются в {USER_DATA_FILE}")
+    print("📱 Открывай Telegram и пиши /start")
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
